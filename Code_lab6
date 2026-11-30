@@ -1,0 +1,164 @@
+"""Лабораторная работа № 6. Telegram-бот заказа еды с FSM.
+"""
+
+import asyncio
+import logging
+import os
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage, SimpleEventIsolation
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+
+class OrderFood(StatesGroup):
+    choosing_food = State()
+    choosing_size = State()
+    confirming = State()
+
+
+# Меню объединяет блюда из условия и примеров диалогов.
+FOODS = ("Суши", "Спагетти", "Хачапури", "Пицца", "Бургер", "Картошка фри")
+SIZES = ("Маленькая", "Средняя", "Большая")
+CANCEL_TEXT = "Заказ отменён. Для начала заново введите /start"
+router = Router()
+
+
+def choice_keyboard(options: tuple[str, ...], prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label, callback_data=f"{prefix}:{index}")]
+        for index, label in enumerate(options)
+    ])
+
+
+def confirmation_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Подтвердить", callback_data="order:confirm"),
+        InlineKeyboardButton(text="Отмена", callback_data="order:cancel"),
+    ]])
+
+
+async def send_step(
+    message: Message, state: FSMContext, text: str, keyboard: InlineKeyboardMarkup
+) -> None:
+    sent = await message.answer(text, reply_markup=keyboard)
+    await state.update_data(prompt_id=sent.message_id)
+
+
+async def active_button(callback: CallbackQuery, state: FSMContext) -> bool:
+    """Не разрешаем использовать кнопки из предыдущих заказов."""
+    data = await state.get_data()
+    if not isinstance(callback.message, Message) or (
+        callback.message.message_id != data.get("prompt_id")
+    ):
+        await callback.answer("Эта кнопка устарела. Используйте последнее сообщение.", show_alert=True)
+        return False
+    await callback.answer()
+    return True
+
+
+@router.message(CommandStart())
+async def start_order(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(OrderFood.choosing_food)
+    name = message.from_user.full_name if message.from_user else "гость"
+    await send_step(
+        message, state, f"Здравствуйте, {name}! Что будете заказывать?",
+        choice_keyboard(FOODS, "food"),
+    )
+
+
+@router.message(Command("cancel"))
+async def cancel_order(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await message.answer(CANCEL_TEXT)
+
+
+@router.callback_query(OrderFood.choosing_food, F.data.in_({f"food:{i}" for i in range(len(FOODS))}))
+async def choose_food(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await active_button(callback, state):
+        return
+    food = FOODS[int(callback.data.split(":")[1])]
+    await state.update_data(food=food)
+    await state.set_state(OrderFood.choosing_size)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await send_step(
+        callback.message, state, f"Вы выбрали: {food}. Какой размер порции?",
+        choice_keyboard(SIZES, "size"),
+    )
+
+
+@router.callback_query(OrderFood.choosing_size, F.data.in_({f"size:{i}" for i in range(len(SIZES))}))
+async def choose_size(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await active_button(callback, state):
+        return
+    size = SIZES[int(callback.data.split(":")[1])]
+    data = await state.update_data(size=size)
+    await state.set_state(OrderFood.confirming)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await send_step(
+        callback.message, state,
+        f"Ваш заказ:\n— Блюдо: {data['food']}\n— Размер: {size}\n\nПодтверждаете заказ?",
+        confirmation_keyboard(),
+    )
+
+
+@router.callback_query(OrderFood.confirming, F.data.in_({"order:confirm", "order:cancel"}))
+async def finish_order(callback: CallbackQuery, state: FSMContext) -> None:
+    if not await active_button(callback, state):
+        return
+    data = await state.get_data()
+    await state.clear()
+    await callback.message.edit_reply_markup(reply_markup=None)
+    if callback.data == "order:cancel":
+        await callback.message.answer(CANCEL_TEXT)
+    else:
+        await callback.message.answer(
+            f"Заказ принят!\n— Блюдо: {data['food']}\n— Размер: {data['size']}\n\n"
+            "Для нового заказа введите /start"
+        )
+
+
+# Эти обработчики не меняют состояние: неверный ввод не продвигает заказ.
+@router.message(OrderFood.choosing_food)
+async def invalid_food(message: Message) -> None:
+    await message.answer("Пожалуйста, выберите блюдо с помощью кнопок выше. Для отмены — /cancel")
+
+
+@router.message(OrderFood.choosing_size)
+async def invalid_size(message: Message) -> None:
+    await message.answer("Пожалуйста, выберите размер с помощью кнопок выше. Для отмены — /cancel")
+
+
+@router.message(OrderFood.confirming)
+async def invalid_confirmation(message: Message) -> None:
+    await message.answer("Нажмите «Подтвердить» или «Отмена» в сообщении с заказом. Для отмены — /cancel")
+
+
+@router.callback_query()
+async def outdated_button(callback: CallbackQuery) -> None:
+    await callback.answer("Кнопка недоступна. Используйте текущий шаг или введите /start.", show_alert=True)
+
+
+@router.message()
+async def unknown_message(message: Message) -> None:
+    await message.answer("Чтобы оформить заказ, введите /start")
+
+
+async def main() -> None:
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Не задан BOT_TOKEN. Получите токен у @BotFather и задайте переменную окружения.")
+    # Изоляция последовательно обрабатывает события одного пользователя,
+    # в том числе быстрые повторные нажатия кнопки подтверждения.
+    dispatcher = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
+    dispatcher.include_router(router)
+    async with Bot(token=token) as bot:
+        await dispatcher.start_polling(bot)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(main())
